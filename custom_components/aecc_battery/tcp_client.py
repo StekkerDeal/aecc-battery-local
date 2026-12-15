@@ -144,38 +144,28 @@ class AeccTcpClient:
                 _LOGGER.debug("DeviceManagement probe error: %s", exc)
                 return None
 
-    async def read_holding_registers(self, start: int, count: int) -> list[int] | ModbusException | None:
-        """Read ``count`` holding registers from ``start`` over Modbus TCP.
-
-        Same socket and lock as the JSON commands, for firmware that dispatches
-        per frame. Returns the unsigned 16-bit words, a ModbusException when the
-        device refused the address, or None when nothing usable came back. In
-        that last case the socket is closed so the JSON path never inherits a
-        half-read binary reply. Read-only by design: this is the only Modbus
-        function code in the integration.
-        """
-        async with self._io_lock:
-            try:
-                reader, writer = await self._manager.get_reader_writer()
-            except (TimeoutError, OSError) as exc:
-                _LOGGER.debug("Modbus read %d x%d failed: %s", start, count, exc)
-                return None
-            self._connected = True
-            return await self._modbus_exchange(reader, writer, start, count)
-
-    async def read_register_blocks_separately(
-        self, blocks: Sequence[tuple[int, int]]
+    async def read_register_blocks(
+        self, blocks: Sequence[tuple[int, int]], *, own_connection: bool
     ) -> list[list[int] | ModbusException | None] | None:
-        """Read blocks on a connection of their own, closed again afterwards.
+        """Read holding-register blocks over Modbus TCP in one round, then close the socket.
 
-        For firmware that only answers the protocol of a connection's first
-        frame. The JSON socket is closed first, so a device that serves one
-        client never sees two; the next JSON request reconnects. Returns None
-        when the connection could not be opened, otherwise one result per
-        block, stopping after the first None.
+        Each result is the block's unsigned 16-bit words, a ModbusException when
+        the device refused the address, or None when nothing usable came back.
+        Read-only by design: holding-register reads are the only Modbus function
+        code in the integration.
+
+        Some firmware ignores commands on a socket that has carried Modbus, so
+        the round holds the lock throughout and ends with a closed socket: the
+        next command always goes out on a fresh connection. With
+        ``own_connection`` the JSON socket is closed first, for firmware that
+        only answers the protocol of a connection's first frame; a device that
+        serves one client never sees two. Returns None when the connection
+        could not be opened, otherwise one result per block, stopping after the
+        first None.
         """
         async with self._io_lock:
-            await self._manager.close()
+            if own_connection:
+                await self._manager.close()
             try:
                 try:
                     reader, writer = await self._manager.get_reader_writer()

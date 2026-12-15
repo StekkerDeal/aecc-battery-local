@@ -16,6 +16,11 @@ from custom_components.aecc_battery.const import (
     CONF_MODEL,
     CONF_NAME,
     CONF_PORT,
+    MODE_CUSTOM,
+    MODE_REGISTERS,
+    MODE_SELF_CONSUMPTION,
+    REG_CONTROL_TIME1,
+    SLOT_DISABLED,
 )
 
 
@@ -119,6 +124,7 @@ class FakeConnection:
         self.buffer = b""
         # (protocol, answered) per frame received.
         self.frames: list[tuple[str, bool]] = []
+        self.carried_modbus = False
 
 
 class FakeDevice(SocketTracker):
@@ -126,14 +132,21 @@ class FakeDevice(SocketTracker):
 
     ``first_frame``: a connection answers only the protocol of its first frame.
     ``both``: JSON and Modbus are answered on one socket. With ``single_client``
-    a connection opened while another is live never gets an answer.
+    a connection opened while another is live never gets an answer. With
+    ``drops_on_modbus`` any Modbus frame stops the running command, and a
+    command set on a socket that carried Modbus is acknowledged but not run.
+    Control writes land in ``control``; ``running`` says whether the battery
+    carries out an active slot.
     """
 
-    def __init__(self, mode: str = "first_frame", single_client: bool = True) -> None:
+    def __init__(self, mode: str = "first_frame", single_client: bool = True, drops_on_modbus: bool = False) -> None:
         super().__init__()
         assert mode in ("first_frame", "both")
         self.mode = mode
         self.single_client = single_client
+        self.drops_on_modbus = drops_on_modbus
+        self.control: dict[str, str] = dict(CONTROL_INFO)
+        self.running = False
         self.blocks: dict[tuple[int, int], list[int]] = dict(TSUN_BLOCKS)
         self.silent_blocks: set[tuple[int, int]] = set()
         self.connect_error: BaseException | None = None
@@ -191,10 +204,14 @@ class FakeDevice(SocketTracker):
                 protocol = "modbus"
             if conn.protocol is None:
                 conn.protocol = protocol
+            if protocol == "modbus":
+                conn.carried_modbus = True
+                if self.drops_on_modbus:
+                    self.running = False
             answers = not conn.deaf and (self.mode == "both" or protocol == conn.protocol)
             reply = None
             if answers:
-                reply = self._json_reply(frame) if protocol == "json" else self._modbus_reply(frame)
+                reply = self._json_reply(frame, conn) if protocol == "json" else self._modbus_reply(frame)
             else:
                 self._record_modbus_request(frame, protocol)
             conn.frames.append((protocol, reply is not None))
@@ -205,7 +222,7 @@ class FakeDevice(SocketTracker):
         if protocol == "modbus" and len(frame) == 12:
             self.modbus_requests.append(struct.unpack(">HH", frame[8:12]))
 
-    def _json_reply(self, frame: bytes) -> bytes:
+    def _json_reply(self, frame: bytes, conn: FakeConnection) -> bytes:
         request = json.loads(frame)
         serial = request.get("SerialNumber")
         command = request.get("Get")
@@ -213,8 +230,23 @@ class FakeDevice(SocketTracker):
         if command == "EnergyParameter":
             reply["SSumInfoList"] = dict(ENERGY_SUMMARY)
         elif command == "Energycontrolparameters":
-            reply["ControlInfo"] = dict(CONTROL_INFO)
+            reply["ControlInfo"] = dict(self.control)
+        written = request.get("SetControlInfo")
+        if isinstance(written, dict):
+            self.control.update(written)
+            slot = written.get("3003")
+            if slot is not None:
+                active = slot.startswith("1,")
+                self.running = active and not (self.drops_on_modbus and conn.carried_modbus)
         return (json.dumps(reply) + "\n").encode("utf-8")
+
+    def hold_idle(self) -> None:
+        """Start in Custom / Manual with no command, so the Modbus probe may run."""
+        self.control.update({**MODE_REGISTERS[MODE_CUSTOM], REG_CONTROL_TIME1: SLOT_DISABLED})
+
+    def run_self_consumption(self) -> None:
+        """The battery's own AI mode, as the app would leave it."""
+        self.control.update(MODE_REGISTERS[MODE_SELF_CONSUMPTION])
 
     def _modbus_reply(self, frame: bytes) -> bytes | None:
         tid, _proto, _length, unit, function, start, count = struct.unpack(">HHHBBHH", frame)
@@ -251,6 +283,12 @@ def lunergy_device(monkeypatch) -> FakeDevice:
 def tsun_device(monkeypatch) -> FakeDevice:
     """Answers JSON and Modbus on one socket and serves one client."""
     return _install_fake_device(monkeypatch, FakeDevice(mode="both", single_client=True))
+
+
+@pytest.fixture
+def dropping_device(monkeypatch) -> FakeDevice:
+    """Answers both protocols on one socket, but any Modbus read drops the running command."""
+    return _install_fake_device(monkeypatch, FakeDevice(mode="both", single_client=True, drops_on_modbus=True))
 
 
 @pytest.fixture
@@ -308,8 +346,8 @@ def mock_tcp_client():
         )
         client.set_control_parameters = AsyncMock(return_value={"result": "ok"})
         client.get_device_management_info = AsyncMock(return_value=None)
-        client.read_holding_registers = AsyncMock(return_value=None)
-        client.read_register_blocks_separately = AsyncMock(return_value=None)
+        client.read_register_blocks = AsyncMock(return_value=None)
+        client.json_socket_open = True
         yield client
 
 

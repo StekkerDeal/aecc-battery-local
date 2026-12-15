@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import struct
 import time
+import types
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -27,6 +28,7 @@ from custom_components.aecc_battery.const import (
     MB_TEMP_3,
     MODBUS_BLOCKS,
     MODBUS_REFRESH_INTERVAL,
+    MODE_CUSTOM,
 )
 from custom_components.aecc_battery.coordinator import AeccBatteryCoordinator, _i16, _u32_low_first
 from custom_components.aecc_battery.sensor import _MODBUS_SENSORS, AeccModbusSensor
@@ -66,32 +68,38 @@ def _reply(tid: int, pdu: bytes) -> list[bytes]:
     return [struct.pack(">HHHB", tid, 0, len(pdu) + 1, 1), pdu]
 
 
+async def read_one(client: AeccTcpClient, start: int, count: int) -> list[int] | ModbusException | None:
+    """One block as a round of its own on the JSON socket."""
+    results = await client.read_register_blocks(((start, count),), own_connection=False)
+    return results[0] if results else None
+
+
 # ── Transport ──────────────────────────────────────────────────────────────────
 
 
-async def test_request_frame_is_read_holding_registers(monkeypatch) -> None:
+async def test_request_frame_reads_holding_registers(monkeypatch) -> None:
     pdu = bytes([0x03, 46]) + bytes(46)
     client, writer = _client(monkeypatch, _reply(1, pdu) + _reply(2, pdu))
 
-    assert await client.read_holding_registers(65030, 23) == [0] * 23
+    assert await read_one(client, 65030, 23) == [0] * 23
     assert writer.write.call_args[0][0] == bytes.fromhex("000100000006 01 03 fe06 0017".replace(" ", ""))
 
-    await client.read_holding_registers(65030, 23)
+    await read_one(client, 65030, 23)
     assert writer.write.call_args[0][0][:2] == b"\x00\x02"  # transaction id increments
 
 
 async def test_real_soc_reply_decodes(monkeypatch) -> None:
     client, writer = _client(monkeypatch, [SOC_REPLY[:7], SOC_REPLY[7:]])
 
-    assert await client.read_holding_registers(65030, 1) == [70]
-    writer.close.assert_not_called()
+    assert await read_one(client, 65030, 1) == [70]
+    writer.close.assert_called_once()  # every round ends with the socket closed
 
 
 async def test_exception_reply_is_returned_not_fatal(monkeypatch) -> None:
     client, writer = _client(monkeypatch, _reply(1, bytes([0x83, 0x02])))
 
-    assert await client.read_holding_registers(3000, 1) == ModbusException(2)
-    writer.close.assert_not_called()
+    assert await read_one(client, 3000, 1) == ModbusException(2)
+    assert client.consecutive_failures == 0
 
 
 @pytest.mark.parametrize(
@@ -106,7 +114,7 @@ async def test_exception_reply_is_returned_not_fatal(monkeypatch) -> None:
 async def test_malformed_reply_closes_socket_and_returns_none(monkeypatch, chunks) -> None:
     client, writer = _client(monkeypatch, chunks)
 
-    assert await client.read_holding_registers(65030, 1) is None
+    assert await read_one(client, 65030, 1) is None
 
     writer.close.assert_called_once()
     assert client.consecutive_failures == 0
@@ -120,7 +128,7 @@ async def test_timeout_closes_socket_and_returns_none(monkeypatch) -> None:
     monkeypatch.setattr("custom_components.aecc_battery.tcp_client.MODBUS_READ_TIMEOUT", 0.01)
     client, writer = _client(monkeypatch, never)
 
-    assert await client.read_holding_registers(65030, 1) is None
+    assert await read_one(client, 65030, 1) is None
     writer.close.assert_called_once()
     assert client.consecutive_failures == 0
 
@@ -138,23 +146,67 @@ _TELEMETRY = TSUN_TELEMETRY
 _TSUN_BLOCKS = TSUN_BLOCKS
 
 
-def _answering(blocks=_TSUN_BLOCKS):
-    async def read(start, count):
-        return blocks[(start, count)]
+def rounds(shared=_TSUN_BLOCKS, separate=None) -> AsyncMock:
+    """A ``read_register_blocks`` mock.
+
+    ``shared``: the reply per block on the JSON socket (stopping at the first
+    None, like the client), or None when the connection failed. ``separate``:
+    what a round on a connection of its own returns.
+    """
+
+    async def read(blocks, *, own_connection):
+        if own_connection:
+            return separate
+        if shared is None:
+            return None
+        results = []
+        for block in blocks:
+            results.append(shared[block])
+            if shared[block] is None:
+                break
+        return results
 
     return AsyncMock(side_effect=read)
 
 
-@pytest.fixture
-def coordinator(hass: HomeAssistant) -> AeccBatteryCoordinator:
+def round_calls(mock: AsyncMock, *, own_connection: bool) -> int:
+    return sum(1 for call in mock.await_args_list if call.kwargs["own_connection"] is own_connection)
+
+
+def every_block(reply) -> dict:
+    return dict.fromkeys(MODBUS_BLOCKS, reply)
+
+
+def hold_idle(coord: AeccBatteryCoordinator) -> AeccBatteryCoordinator:
+    """Custom / Manual with no command and a known slot: Modbus may be read."""
+    coord.current_work_mode = MODE_CUSTOM
+    coord._control_unknown = False
+    return coord
+
+
+def later(monkeypatch, seconds: float) -> None:
+    """Move only the coordinator's clock; the event loop keeps real time."""
+    moved = time.monotonic() + seconds
+    clock = types.SimpleNamespace(monotonic=lambda: moved, time=time.time)
+    monkeypatch.setattr("custom_components.aecc_battery.coordinator.time", clock)
+
+
+def make_coordinator(hass: HomeAssistant) -> AeccBatteryCoordinator:
+    """A coordinator over a mocked client, held idle in Custom / Manual."""
     client = AsyncMock()
     client.host = "192.168.1.100"
     client.port = 8080
     client.consecutive_failures = 0
-    client.read_register_blocks_separately = AsyncMock(return_value=None)
+    client.json_socket_open = True
+    client.read_register_blocks = rounds()
     coord = AeccBatteryCoordinator(hass, client, device_name="Test", manufacturer="TSUN")
     coord.data = {"SSumInfoList": {"AverageBatteryAverageSOC": "70"}}
-    return coord
+    return hold_idle(coord)
+
+
+@pytest.fixture
+def coordinator(hass: HomeAssistant) -> AeccBatteryCoordinator:
+    return make_coordinator(hass)
 
 
 @pytest.fixture
@@ -165,7 +217,7 @@ def config_entry():
 
 
 async def test_probe_marks_unsupported_on_exception(coordinator: AeccBatteryCoordinator) -> None:
-    coordinator.client.read_holding_registers = AsyncMock(return_value=ModbusException(2))
+    coordinator.client.read_register_blocks = rounds(every_block(ModbusException(2)))
 
     await coordinator.async_probe_modbus()
 
@@ -174,17 +226,14 @@ async def test_probe_marks_unsupported_on_exception(coordinator: AeccBatteryCoor
 
 
 async def test_probe_marks_unsupported_on_silence(coordinator: AeccBatteryCoordinator) -> None:
-    coordinator.client.read_holding_registers = AsyncMock(return_value=None)
+    coordinator.client.read_register_blocks = rounds(every_block(None))
 
     await coordinator.async_probe_modbus()
 
     assert coordinator.modbus_supported is False
-    assert coordinator.client.read_holding_registers.await_count == 1  # no point sending more
 
 
 async def test_probe_decodes_every_block(coordinator: AeccBatteryCoordinator) -> None:
-    coordinator.client.read_holding_registers = _answering()
-
     await coordinator.async_probe_modbus()
 
     assert coordinator.modbus_supported is True
@@ -201,7 +250,9 @@ async def test_probe_decodes_every_block(coordinator: AeccBatteryCoordinator) ->
 
 
 async def test_failed_block_keeps_earlier_values(coordinator: AeccBatteryCoordinator) -> None:
-    coordinator.client.read_holding_registers = AsyncMock(side_effect=[_TELEMETRY, None])
+    blocks = every_block(None)
+    blocks[MODBUS_BLOCKS[0]] = _TELEMETRY
+    coordinator.client.read_register_blocks = rounds(blocks)
 
     await coordinator.async_probe_modbus()
 
@@ -214,7 +265,7 @@ async def test_failed_block_keeps_earlier_values(coordinator: AeccBatteryCoordin
 async def test_refused_block_is_skipped(coordinator: AeccBatteryCoordinator) -> None:
     blocks = dict(_TSUN_BLOCKS)
     blocks[(30073, 3)] = ModbusException(2)
-    coordinator.client.read_holding_registers = _answering(blocks)
+    coordinator.client.read_register_blocks = rounds(blocks)
 
     await coordinator.async_probe_modbus()
 
@@ -224,32 +275,29 @@ async def test_refused_block_is_skipped(coordinator: AeccBatteryCoordinator) -> 
 
 
 async def test_refresh_is_throttled(coordinator: AeccBatteryCoordinator, monkeypatch) -> None:
-    coordinator.client.read_holding_registers = _answering()
     await coordinator.async_probe_modbus()
-    coordinator.client.read_holding_registers.reset_mock()
+    coordinator.client.read_register_blocks.reset_mock()
 
     await coordinator._async_maybe_refresh_modbus()
-    assert coordinator.client.read_holding_registers.await_count == 0
+    coordinator.client.read_register_blocks.assert_not_awaited()
 
-    later = time.monotonic() + MODBUS_REFRESH_INTERVAL + 1
-    monkeypatch.setattr("custom_components.aecc_battery.coordinator.time.monotonic", lambda: later)
+    later(monkeypatch, MODBUS_REFRESH_INTERVAL + 1)
     await coordinator._async_maybe_refresh_modbus()
-    assert coordinator.client.read_holding_registers.await_count == len(MODBUS_BLOCKS)
+    coordinator.client.read_register_blocks.assert_awaited_once_with(MODBUS_BLOCKS, own_connection=False)
 
 
 async def test_refresh_never_runs_when_unsupported(coordinator: AeccBatteryCoordinator) -> None:
     coordinator.modbus_supported = False
-    coordinator.client.read_holding_registers = _answering()
 
     await coordinator._async_maybe_refresh_modbus()
 
-    coordinator.client.read_holding_registers.assert_not_awaited()
+    coordinator.client.read_register_blocks.assert_not_awaited()
 
 
 async def test_raising_client_never_fails_the_poll(coordinator: AeccBatteryCoordinator) -> None:
     coordinator.modbus_supported = True
     coordinator.client.get_energy_parameters = AsyncMock(return_value=coordinator.data)
-    coordinator.client.read_holding_registers = AsyncMock(side_effect=RuntimeError("boom"))
+    coordinator.client.read_register_blocks = AsyncMock(side_effect=RuntimeError("boom"))
 
     assert await coordinator._async_update_data() == coordinator.data
     assert coordinator._last_modbus_error == "boom"

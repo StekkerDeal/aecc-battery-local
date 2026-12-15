@@ -20,6 +20,7 @@ from .const import (
     CONF_MODEL,
     CONF_NAME,
     CONF_PORT,
+    DATA_MODBUS_CARRY,
     DEFAULT_BRAND_PROFILE,
     DEFAULT_TIMEOUT,
     DOMAIN,
@@ -79,7 +80,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Read initial register state, probe DeviceManagement and the Modbus map
     await coordinator.async_read_initial_state()
     await coordinator.async_probe_device_management()
-    await coordinator.async_probe_modbus()
+    carried = hass.data.get(DATA_MODBUS_CARRY, {}).pop(entry.entry_id, None)
+    if carried is not None:
+        coordinator.adopt_modbus(*carried)
+    else:
+        await coordinator.async_probe_modbus()
 
     # Up to 1.4.3 the device was keyed by host:port (the serial never parsed on
     # JET). 1.4.4 fixed the parse, so the identifier flips to the serial and HA

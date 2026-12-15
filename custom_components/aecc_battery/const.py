@@ -42,13 +42,19 @@ WIFI_RSSI_REFRESH_INTERVAL = 60  # seconds
 # Modbus TCP telemetry on the JSON port. Most firmware answers both protocols on
 # one socket (dispatch per frame); some only answer the protocol of a
 # connection's first frame, and there the blocks are read on a short connection
-# of their own. Read-only: no write function codes exist in this integration.
-# The map is disjoint from the 3000+ JSON control registers and not every brand
-# is known to expose it, so it is probed at setup, which also picks the
-# connection, and the entities only exist when the probe answers.
+# of their own. Some firmware also drops whatever the battery runs on any Modbus
+# read, and ignores commands on a socket that carried Modbus, so the blocks are
+# only read while the battery is held idle, and every round ends with the socket
+# closed. Read-only: no write function codes exist in this integration. The map
+# is disjoint from the 3000+ JSON control registers and not every brand is known
+# to expose it, so it is probed once the battery is held idle, which also picks
+# the connection, and the entities only exist when the probe answers.
 MODBUS_UNIT_ID = 1
 MODBUS_TRANSPORT_SHARED = "shared"
 MODBUS_TRANSPORT_SEPARATE = "separate"
+# hass.data key: entry_id -> (transport, values), handed from a probe that ran
+# after setup to the reload it scheduled.
+DATA_MODBUS_CARRY = f"{DOMAIN}_modbus_carry"
 MODBUS_REFRESH_INTERVAL = 30  # seconds - temperatures and counters move slowly
 MODBUS_READ_TIMEOUT = 3  # seconds - same budget as the DeviceManagement probe
 # (start, count) blocks; every register below falls inside one of them.

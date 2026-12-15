@@ -6,9 +6,11 @@ import asyncio
 import logging
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from homeassistant.config_entries import UnknownEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -16,6 +18,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .cleaners import CLEANERS, CleanerContext
 from .const import (
     BRAND_AEG,
+    DATA_MODBUS_CARRY,
     DEFAULT_BRAND_PROFILE,
     DOMAIN,
     MAX_REGISTER_POWER_DEFAULT,
@@ -130,11 +133,17 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # picked by the probe; None when Modbus is not available.
         self.modbus_transport: str | None = None
         self._modbus_first_block_silent = False
+        # Set when setup found the battery busy: the probe runs at the first
+        # poll with the battery held idle.
+        self._modbus_probe_pending = False
         self.modbus: dict[int, int | float] = {}
         self._last_modbus_refresh: float | None = None
         self._last_modbus_error: str | None = None
         self._commanded_power: int = 0
         self._commanded_direction: str = "Idle"
+        # True while what slot 3003 holds is not known: before the initial
+        # read parsed it, and after a control write that may not have landed.
+        self._control_unknown = True
         self._commanded_min_soc: int = 10
         self._commanded_max_soc: int = 100
         self.max_charge_power: int = max_charge_power
@@ -289,6 +298,7 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._last_good_data = raw
         await self._async_maybe_refresh_rssi()
+        await self._async_maybe_run_pending_probe()
         await self._async_maybe_refresh_modbus()
         return raw
 
@@ -314,16 +324,92 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if info is not None:
             self._parse_device_management(info)
 
+    def _manual_command_running(self) -> bool:
+        """True while Custom / Manual runs a charge or discharge command."""
+        return (
+            self._current_work_mode == MODE_CUSTOM and self._commanded_direction != "Idle" and self._commanded_power > 0
+        )
+
+    def _battery_held_idle(self) -> bool:
+        """True while Home Assistant holds the battery idle in Custom / Manual.
+
+        Some firmware drops whatever the battery runs on any Modbus read, its own
+        modes included, so the Modbus map is only read when there is nothing to
+        drop.
+        """
+        return (
+            self._current_work_mode == MODE_CUSTOM and not self._control_unknown and not self._manual_command_running()
+        )
+
+    async def _run_while_held_idle(self, action: Callable[[], Awaitable[None]]) -> bool:
+        """Run ``action`` under the write lock when the battery is held idle there.
+
+        Checked under the lock: a command that landed while this waited must
+        not be followed by a Modbus read. False when the battery was busy.
+        """
+        async with self._write_lock:
+            if not self._battery_held_idle():
+                return False
+            await action()
+            return True
+
+    @property
+    def modbus_paused(self) -> bool:
+        """True while Modbus rounds are held back because the battery is not idle."""
+        return bool(self.modbus_supported or self._modbus_probe_pending) and not self._battery_held_idle()
+
     async def async_probe_modbus(self) -> None:
-        """Find out once whether, and over which connection, the device answers the Modbus map.
+        """Probe the Modbus map at setup, or once the battery is held idle.
+
+        While the battery runs something the probe waits, and the first idle
+        poll runs it; when Modbus answers there, the entry reloads once so the
+        Modbus entities get created.
+        """
+        if not await self._run_while_held_idle(self._probe_modbus):
+            self._modbus_probe_pending = True
+            _LOGGER.debug("Modbus probe waits until the battery is held idle")
+
+    async def _async_maybe_run_pending_probe(self) -> None:
+        """Run the probe that setup held back, at the first poll with the battery held idle."""
+        if not self._modbus_probe_pending or not self._battery_held_idle():
+            return
+
+        async def _probe() -> None:
+            self._modbus_probe_pending = False
+            try:
+                await self._probe_modbus()
+            except Exception as exc:  # noqa: BLE001 - never let the probe fail the poll
+                self.modbus_supported = False
+                self.modbus_transport = None
+                self._last_modbus_error = str(exc)
+                _LOGGER.debug("Modbus probe failed: %s", exc)
+
+        if not await self._run_while_held_idle(_probe) or not self.modbus_supported or self.config_entry is None:
+            return
+        entry_id = self.config_entry.entry_id
+        # Handed to the reloaded setup, which then needs no probe of its own:
+        # it could find the battery busy again and wait for another reload.
+        carried = self.hass.data.setdefault(DATA_MODBUS_CARRY, {})
+        carried[entry_id] = (self.modbus_transport, dict(self.modbus))
+        _LOGGER.info("Modbus telemetry answered after setup, reloading to add its entities")
+        try:
+            self.hass.config_entries.async_schedule_reload(entry_id)
+        except UnknownEntry:
+            carried.pop(entry_id, None)
+
+    def adopt_modbus(self, transport: str, values: dict[int, int | float]) -> None:
+        """Take over a probe result and its values from before a reload."""
+        self.modbus_supported = True
+        self.modbus_transport = transport
+        self.modbus = dict(values)
+
+    async def _probe_modbus(self) -> None:
+        """Find out whether, and over which connection, the device answers the Modbus map.
 
         The JSON socket first. Silence there, not a refusal, means firmware that
         only answers a connection's first protocol, so the blocks get one try on
-        a connection of their own. The shared try needs a socket that started
-        with JSON, so a closed or unused one is opened with a JSON request first.
+        a connection of their own.
         """
-        if not self.client.json_socket_open:
-            await self.client.get_energy_parameters()
         self.modbus_transport = MODBUS_TRANSPORT_SHARED
         supported = await self._refresh_modbus()
         if not supported and self._modbus_first_block_silent:
@@ -342,19 +428,25 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Re-read the Modbus blocks on a throttle, after a good energy poll.
 
         A failed read leaves the previous values in place and never propagates
-        to the poll, the same contract as the RSSI refresh.
+        to the poll, the same contract as the RSSI refresh. While the battery is
+        not held idle the round waits, unstamped, so it runs at the first idle
+        poll.
         """
-        if not self.modbus_supported:
+        if not self.modbus_supported or not self._battery_held_idle():
             return
         now = time.monotonic()
         if self._last_modbus_refresh is not None and (now - self._last_modbus_refresh) < MODBUS_REFRESH_INTERVAL:
             return
-        self._last_modbus_refresh = now
-        try:
-            await self._refresh_modbus()
-        except Exception as exc:  # noqa: BLE001 - never let the Modbus refresh fail the poll
-            self._last_modbus_error = str(exc)
-            _LOGGER.debug("Modbus refresh failed: %s", exc)
+
+        async def _round() -> None:
+            self._last_modbus_refresh = now
+            try:
+                await self._refresh_modbus()
+            except Exception as exc:  # noqa: BLE001 - never let the Modbus refresh fail the poll
+                self._last_modbus_error = str(exc)
+                _LOGGER.debug("Modbus refresh failed: %s", exc)
+
+        await self._run_while_held_idle(_round)
 
     async def _refresh_modbus(self) -> bool:
         """Read every block over the probed connection and decode what answered.
@@ -362,25 +454,24 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         True when the first block answered. A block the device refuses (exception
         reply) is skipped, since a brand may expose part of the map. A block with
         no usable reply stops the round: the client has closed the socket and
-        further frames would go nowhere.
+        further frames would go nowhere. The shared try needs a socket that
+        started with JSON, and every round closes it, so a closed one is opened
+        with a JSON request first.
         """
         self._last_modbus_error = None
-        results: list[list[int] | ModbusException | None]
-        if self.modbus_transport == MODBUS_TRANSPORT_SEPARATE:
-            separate = await self.client.read_register_blocks_separately(MODBUS_BLOCKS)
-            if separate is None:
-                self._modbus_first_block_silent = True
-                self._last_modbus_error = "separate connection failed"
-                self._last_modbus_refresh = time.monotonic()
-                return False
-            results = separate
-        else:
-            results = []
-            for start, count in MODBUS_BLOCKS:
-                result = await self.client.read_holding_registers(start, count)
-                results.append(result)
-                if result is None:
-                    break
+        separate = self.modbus_transport == MODBUS_TRANSPORT_SEPARATE
+        if not separate and not self.client.json_socket_open:
+            await self.client.get_energy_parameters()
+        # Without a JSON socket to share, a Modbus-first socket would answer on
+        # first-frame firmware and pass the probe as shared.
+        results = None
+        if separate or self.client.json_socket_open:
+            results = await self.client.read_register_blocks(MODBUS_BLOCKS, own_connection=separate)
+        if results is None:
+            self._modbus_first_block_silent = True
+            self._last_modbus_error = "connection failed"
+            self._last_modbus_refresh = time.monotonic()
+            return False
         self._modbus_first_block_silent = not results or results[0] is None
 
         words: dict[int, int] = {}
@@ -772,13 +863,26 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.debug("Write-back verify for %s failed: %s", operation, exc)
             return None
 
-    async def _logged_write(self, payload: dict[str, str], operation: str) -> bool:
+    async def _logged_write(
+        self,
+        payload: dict[str, str],
+        operation: str,
+        *,
+        record: Callable[[bool], None] | None = None,
+    ) -> bool:
         """Send a control-register write and append an entry to the audit trail.
 
         Wraps ``client.set_control_parameters`` + ``_verify_write`` so all
         mutating coordinator methods record what they sent, whether the
         device acknowledged, and the per-register verify outcome. The
         rolling buffer is exposed via ``write_history`` for diagnostics.
+
+        A write with ``record`` changes what the battery runs. Its command
+        counts as unknown until the write succeeds, since a lost
+        acknowledgement or a cancel may still have started it; on success
+        ``record`` stores the new state while the write lock is still held, so a
+        Modbus round waiting on the lock sees it. It gets whether the command
+        was known before this write.
         """
         entry: dict[str, Any] = {
             "timestamp": datetime.now(UTC).isoformat(),
@@ -792,7 +896,14 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._pending_writes += 1
         try:
             async with self._write_lock:
-                return await self._send_and_verify(entry, payload, operation)
+                if record is None:
+                    return await self._send_and_verify(entry, payload, operation)
+                known_before = not self._control_unknown
+                self._control_unknown = True
+                success = await self._send_and_verify(entry, payload, operation)
+                if success:
+                    record(known_before)
+                return success
         finally:
             self._pending_writes -= 1
 
@@ -922,7 +1033,7 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Only while a manual command is running: an idle slot has nothing to
         honour, and in Self-Consumption the AI owns the slot.
         """
-        if self._current_work_mode == MODE_CUSTOM and self._commanded_direction != "Idle" and self._commanded_power > 0:
+        if self._manual_command_running():
             return {REG_CONTROL_TIME1: self._slot_for(self._commanded_direction, self._commanded_power)}
         return {}
 
@@ -965,14 +1076,18 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             slot1,
         )
 
-        success = await self._logged_write(payload, f"battery_control({direction}, {power_w}W)")
-        if success:
+        def _record(_known_before: bool) -> None:
             # Any manual direction/power command puts the device in Custom
-            # mode. Record it and refresh every control entity so the Work
-            # Mode selector reflects Custom instead of its stale value.
+            # mode, and slot 3003 now holds exactly this command.
             self._commanded_direction = direction
             self._commanded_power = power_w
             self._current_work_mode = MODE_CUSTOM
+            self._control_unknown = False
+
+        success = await self._logged_write(payload, f"battery_control({direction}, {power_w}W)", record=_record)
+        if success:
+            # Refresh every control entity so the Work Mode selector reflects
+            # Custom instead of its stale value.
             self.async_update_listeners()
         return success
 
@@ -994,14 +1109,21 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if mode == MODE_CUSTOM:
             payload[REG_SCHEDULE_MODE] = self._custom_schedule_mode()
         _LOGGER.info("SET work_mode %r -> registers=%s", mode, payload)
-        success = await self._logged_write(payload, f"work_mode({mode})")
-        if success:
+
+        def _record(known_before: bool) -> None:
             self._current_work_mode = mode
             if mode == MODE_SELF_CONSUMPTION:
                 # The AI decides now and the slot we wrote is cleared, so the
                 # remembered setpoint is no longer what the battery is running.
                 self._commanded_direction = "Idle"
                 self._commanded_power = 0
+                self._control_unknown = False
+            else:
+                # Custom leaves slot 3003 as it was: known only if it was before.
+                self._control_unknown = not known_before
+
+        success = await self._logged_write(payload, f"work_mode({mode})", record=_record)
+        if success:
             self.async_update_listeners()
         return success
 
@@ -1081,6 +1203,8 @@ class AeccBatteryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._commanded_direction,
                         slot_str,
                     )
+                if parts[0] == "0" or (parts[0] == "1" and len(parts) >= 5):
+                    self._control_unknown = False
             except (ValueError, IndexError):
                 _LOGGER.debug("Failed to parse control time slot: %r", slot_str)
 
